@@ -1,329 +1,239 @@
-import { deflateSync as pupZ } from "node:zlib";
-import { mkdirSync as pupMk, writeFileSync as pupWr } from "node:fs";
+import { deflateSync } from "node:zlib";
+import { mkdirSync, writeFileSync } from "node:fs";
 
-const pupW = 1024;
-const pupH = 1024;
-const pupBuf = new Uint8ClampedArray(pupW * pupH * 4);
+const W = 1024, H = 1024;
+const px = new Uint8ClampedArray(W * H * 4);
 
-type PupCol = [number, number, number];
+// deterministic PRNG
+let seed = 20261206;
+function rnd() { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; }
 
-function pupSeed(seedIn: number): () => number {
-  let s = seedIn >>> 0;
-  return () => {
-    s = (s + 0x6d2b79f5) >>> 0;
-    let t = s;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
+type C = [number, number, number, number];
+function put(x: number, y: number, c: C) {
+  x = Math.round(x); y = Math.round(y);
+  if (x < 0 || y < 0 || x >= W || y >= H) return;
+  const i = (y * W + x) * 4, a = c[3] / 255;
+  px[i] = px[i] * (1 - a) + c[0] * a;
+  px[i + 1] = px[i + 1] * (1 - a) + c[1] * a;
+  px[i + 2] = px[i + 2] * (1 - a) + c[2] * a;
+  px[i + 3] = 255;
 }
-
-function pupMix(a: PupCol, b: PupCol, t: number): PupCol {
-  return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
-}
-
-function pupPlot(x: number, y: number, c: PupCol, a: number): void {
-  if (a <= 0) return;
-  const xi = x | 0;
-  const yi = y | 0;
-  if (xi < 0 || yi < 0 || xi >= pupW || yi >= pupH) return;
-  const i = (yi * pupW + xi) * 4;
-  const ia = 1 - a;
-  pupBuf[i] = c[0] * a + pupBuf[i] * ia;
-  pupBuf[i + 1] = c[1] * a + pupBuf[i + 1] * ia;
-  pupBuf[i + 2] = c[2] * a + pupBuf[i + 2] * ia;
-  pupBuf[i + 3] = 255;
-}
-
-function pupEllipse(cx: number, cy: number, rx: number, ry: number, ang: number, cTop: PupCol, cBot: PupCol, alpha: number, soft: number): void {
-  const ca = Math.cos(ang);
-  const sa = Math.sin(ang);
-  const ext = Math.max(rx, ry) + soft + 2;
-  const x0 = Math.max(0, Math.floor(cx - ext));
-  const x1 = Math.min(pupW - 1, Math.ceil(cx + ext));
-  const y0 = Math.max(0, Math.floor(cy - ext));
-  const y1 = Math.min(pupH - 1, Math.ceil(cy + ext));
-  const edge = Math.min(rx, ry);
-  for (let y = y0; y <= y1; y++) {
-    for (let x = x0; x <= x1; x++) {
-      const dx = x - cx;
-      const dy = y - cy;
-      const lx = dx * ca + dy * sa;
-      const ly = -dx * sa + dy * ca;
-      const d = Math.sqrt((lx / rx) * (lx / rx) + (ly / ry) * (ly / ry));
-      let cov: number;
-      if (soft > 0) {
-        cov = Math.max(0, Math.min(1, (1 - d) * (edge / soft) + 0.5));
-      } else {
-        cov = Math.max(0, Math.min(1, (1 - d) * edge + 0.5));
-      }
-      if (cov <= 0) continue;
-      const gt = Math.max(0, Math.min(1, (ly / ry + 1) / 2));
-      pupPlot(x, y, pupMix(cTop, cBot, gt), cov * alpha);
+function ellipse(cx: number, cy: number, rx: number, ry: number, c: C, rot = 0) {
+  const cs = Math.cos(rot), sn = Math.sin(rot);
+  const R = Math.max(rx, ry) + 2;
+  for (let y = Math.floor(cy - R); y <= cy + R; y++)
+    for (let x = Math.floor(cx - R); x <= cx + R; x++) {
+      const dx = x - cx, dy = y - cy;
+      const u = (dx * cs + dy * sn) / rx, v = (-dx * sn + dy * cs) / ry;
+      const d = u * u + v * v;
+      if (d <= 1) put(x, y, d > 0.94 ? [c[0], c[1], c[2], c[3] * (1 - (d - 0.94) / 0.06) * 0.6 + c[3] * 0.4] : c);
     }
+}
+function circle(cx: number, cy: number, r: number, c: C) { ellipse(cx, cy, r, r, c); }
+function line(x1: number, y1: number, x2: number, y2: number, w: number, c: C) {
+  const n = Math.ceil(Math.hypot(x2 - x1, y2 - y1)) + 1;
+  for (let i = 0; i <= n; i++) circle(x1 + (x2 - x1) * i / n, y1 + (y2 - y1) * i / n, w / 2, c);
+}
+function heart(cx: number, cy: number, s: number, c: C) {
+  circle(cx - s * 0.45, cy - s * 0.25, s * 0.5, c);
+  circle(cx + s * 0.45, cy - s * 0.25, s * 0.5, c);
+  for (let y = 0; y < s * 1.1; y++) {
+    const wdt = s * 0.95 * (1 - y / (s * 1.15));
+    line(cx - wdt, cy + y, cx + wdt, cy + y, 2, c);
   }
 }
 
-function pupCircle(cx: number, cy: number, r: number, c: PupCol, alpha: number, soft: number): void {
-  pupEllipse(cx, cy, r, r, 0, c, c, alpha, soft);
+// ---------- sky ----------
+for (let y = 0; y < H; y++) {
+  const t = y / H;
+  const r = 255 - t * 30, g = 232 - t * 55, b = 196 - t * 40;
+  for (let x = 0; x < W; x++) put(x, y, [r, g, b, 255]);
 }
+// sun glow + sun
+for (let r = 260; r > 60; r -= 8) circle(150, 150, r, [255, 214, 110, 10]);
+for (let i = 0; i < 12; i++) {
+  const a = i * Math.PI / 6 + 0.2;
+  line(150 + Math.cos(a) * 95, 150 + Math.sin(a) * 95, 150 + Math.cos(a) * 150, 150 + Math.sin(a) * 150, 13, [255, 196, 70, 255]);
+}
+circle(150, 150, 82, [255, 205, 80, 255]);
+circle(150, 150, 70, [255, 220, 110, 255]);
+// clouds
+function cloud(cx: number, cy: number, s: number) {
+  const c: C = [255, 255, 255, 235];
+  ellipse(cx, cy, s * 1.5, s * 0.62, c);
+  ellipse(cx - s * 0.8, cy + s * 0.18, s * 0.8, s * 0.45, c);
+  ellipse(cx + s * 0.85, cy + s * 0.2, s * 0.85, s * 0.48, c);
+  ellipse(cx + s * 0.1, cy - s * 0.35, s * 0.8, s * 0.55, c);
+}
+cloud(820, 130, 62); cloud(640, 220, 40); cloud(905, 300, 34); cloud(300, 90, 36);
 
-function pupStroke(pts: Array<[number, number]>, r0: number, r1: number, c: PupCol, alpha: number): void {
-  const n = pts.length;
-  for (let i = 0; i < n - 1; i++) {
-    const ax = pts[i][0];
-    const ay = pts[i][1];
-    const bx = pts[i + 1][0];
-    const by = pts[i + 1][1];
-    const steps = Math.max(2, Math.ceil(Math.hypot(bx - ax, by - ay)));
-    for (let sIdx = 0; sIdx <= steps; sIdx++) {
-      const t = sIdx / steps;
-      const tt = (i + t) / (n - 1);
-      const r = r0 + (r1 - r0) * tt;
-      pupCircle(ax + (bx - ax) * t, ay + (by - ay) * t, r, c, alpha, 0);
-    }
+// ---------- grass ----------
+for (let y = 700; y < H; y++) {
+  const t = (y - 700) / (H - 700);
+  for (let x = 0; x < W; x++) put(x, y, [120 + t * 30, 196 - t * 30, 96 - t * 20, 255]);
+}
+ellipse(512, 706, 640, 26, [150, 214, 120, 255]);
+// grass blades
+for (let i = 0; i < 900; i++) {
+  const x = rnd() * W, y = 712 + rnd() * 300, h = 8 + rnd() * 20;
+  line(x, y, x + (rnd() - 0.5) * 8, y - h, 2, [90 + rnd() * 40, 170 + rnd() * 40, 70, 160]);
+}
+// flowers
+function flower(x: number, y: number, s: number, petal: C) {
+  for (let i = 0; i < 5; i++) {
+    const a = i * Math.PI * 2 / 5 - Math.PI / 2;
+    ellipse(x + Math.cos(a) * s * 0.8, y + Math.sin(a) * s * 0.8, s * 0.62, s * 0.45, petal, a);
+  }
+  circle(x, y, s * 0.42, [255, 205, 60, 255]);
+}
+const flowerCols: C[] = [[255, 150, 180, 255], [255, 255, 255, 255], [255, 190, 120, 255], [200, 170, 255, 255]];
+for (let i = 0; i < 26; i++) flower(rnd() * W, 740 + rnd() * 260, 6 + rnd() * 7, flowerCols[i % 4]);
+
+// soft shadow under puppy
+ellipse(512, 930, 300, 42, [70, 120, 60, 90]);
+
+// ---------- puppy ----------
+// tail (behind body, wagging up right)
+for (let i = 0; i <= 24; i++) {
+  const t = i / 24;
+  const x = 700 + t * 130, y = 860 - Math.sin(t * Math.PI * 0.62) * 150;
+  circle(x, y, 30 - t * 10, [226, 168, 92, 255]);
+}
+circle(832, 714, 22, [250, 236, 205, 255]);
+// body (sitting, pear shape)
+ellipse(512, 800, 215, 160, [238, 186, 104, 255]);
+ellipse(512, 845, 140, 105, [252, 240, 214, 255]); // belly
+// hind paws
+ellipse(340, 918, 78, 34, [238, 186, 104, 255]);
+ellipse(684, 918, 78, 34, [238, 186, 104, 255]);
+for (const fx of [316, 344, 660, 688]) line(fx, 902, fx, 922, 4, [196, 140, 70, 200]);
+// front legs
+ellipse(452, 878, 34, 74, [244, 198, 118, 255]);
+ellipse(572, 878, 34, 74, [244, 198, 118, 255]);
+ellipse(452, 940, 44, 20, [252, 240, 214, 255]);
+ellipse(572, 940, 44, 20, [252, 240, 214, 255]);
+
+// ears (floppy, behind head)
+ellipse(268, 470, 78, 168, [186, 124, 64, 255], 0.28);
+ellipse(756, 470, 78, 168, [186, 124, 64, 255], -0.28);
+ellipse(282, 490, 44, 120, [214, 152, 92, 255], 0.28);
+ellipse(742, 490, 44, 120, [214, 152, 92, 255], -0.28);
+// head
+ellipse(512, 470, 258, 222, [244, 198, 118, 255]);
+// head shading: soft top light
+ellipse(512, 380, 190, 110, [252, 216, 150, 120]);
+// cheek fluff
+ellipse(300, 560, 60, 44, [244, 198, 118, 255], 0.4);
+ellipse(724, 560, 60, 44, [244, 198, 118, 255], -0.4);
+// muzzle
+ellipse(512, 580, 138, 92, [254, 244, 222, 255]);
+// blush
+ellipse(352, 566, 46, 24, [255, 160, 160, 110]);
+ellipse(672, 566, 46, 24, [255, 160, 160, 110]);
+// nose
+ellipse(512, 536, 40, 28, [70, 44, 38, 255]);
+ellipse(498, 526, 13, 8, [255, 255, 255, 200]);
+// mouth: happy open smile with tongue
+for (let i = 0; i <= 30; i++) {
+  const a = Math.PI * (0.15 + 0.7 * i / 30);
+  circle(512 + Math.cos(a) * 52, 556 + Math.sin(a) * 40, 5, [120, 72, 52, 255]);
+}
+ellipse(512, 606, 26, 30, [255, 138, 158, 255]);
+line(512, 588, 512, 622, 3, [220, 100, 125, 255]);
+// eyes looking UP at butterfly on nose (pupils high + inward)
+function eye(cx: number, cy: number, look: number) {
+  ellipse(cx, cy, 44, 52, [255, 255, 255, 255]);
+  ellipse(cx + look, cy - 16, 33, 40, [52, 34, 26, 255]);
+  circle(cx + look - 10, cy - 30, 12, [255, 255, 255, 255]);
+  circle(cx + look + 11, cy - 8, 6, [255, 255, 255, 255]);
+  // upper lash line
+  for (let i = 0; i <= 20; i++) {
+    const a = Math.PI * (1.05 + 0.9 * i / 20);
+    circle(cx + Math.cos(a) * 44, cy + Math.sin(a) * 52, 5, [80, 50, 34, 255]);
   }
 }
-
-function pupHeart(cx: number, cy: number, size: number, c: PupCol, alpha: number): void {
-  const x0 = Math.max(0, Math.floor(cx - size * 1.3));
-  const x1 = Math.min(pupW - 1, Math.ceil(cx + size * 1.3));
-  const y0 = Math.max(0, Math.floor(cy - size * 1.3));
-  const y1 = Math.min(pupH - 1, Math.ceil(cy + size * 1.3));
-  for (let y = y0; y <= y1; y++) {
-    for (let x = x0; x <= x1; x++) {
-      const nx = (x - cx) / size;
-      const ny = -(y - cy) / size;
-      const v = Math.pow(nx * nx + ny * ny - 1, 3) - nx * nx * ny * ny * ny;
-      const cov = Math.max(0, Math.min(1, 0.5 - v * size * 0.35));
-      if (cov > 0) pupPlot(x, y, c, cov * alpha);
-    }
-  }
+eye(402, 452, 12);
+eye(622, 452, -12);
+// brows raised in wonder
+for (let i = 0; i <= 16; i++) {
+  const t = i / 16;
+  circle(368 + t * 68, 368 - Math.sin(t * Math.PI) * 14, 5, [160, 104, 54, 255]);
+  circle(588 + t * 68, 368 - Math.sin(t * Math.PI) * 14, 5, [160, 104, 54, 255]);
 }
+// fur tuft on top
+for (const [tx, ty, a] of [[492, 258, -0.3], [516, 250, 0], [540, 258, 0.3]] as const)
+  line(tx, ty + 18, tx + Math.sin(a) * 22, ty - 16, 7, [244, 198, 118, 255]);
+// bow on right ear (two loops + knot)
+ellipse(692, 314, 30, 17, [232, 84, 100, 255], 0.45);
+ellipse(742, 314, 30, 17, [232, 84, 100, 255], -0.45);
+ellipse(692, 314, 16, 8, [255, 160, 170, 170], 0.45);
+ellipse(742, 314, 16, 8, [255, 160, 170, 170], -0.45);
+circle(717, 316, 12, [200, 56, 76, 255]);
 
-function pupSparkle(cx: number, cy: number, r: number, c: PupCol, alpha: number): void {
-  pupEllipse(cx, cy, r * 0.22, r, 0, c, c, alpha, r * 0.35);
-  pupEllipse(cx, cy, r, r * 0.22, 0, c, c, alpha, r * 0.35);
-  pupCircle(cx, cy, r * 0.18, c, alpha, 0);
+// butterfly ON the nose
+const bx = 512, by = 496;
+ellipse(bx - 38, by - 10, 38, 23, [150, 120, 255, 255], -0.5);
+ellipse(bx + 38, by - 10, 38, 23, [150, 120, 255, 255], 0.5);
+ellipse(bx - 27, by + 14, 25, 16, [190, 160, 255, 255], 0.4);
+ellipse(bx + 27, by + 14, 25, 16, [190, 160, 255, 255], -0.4);
+circle(bx - 43, by - 15, 7, [255, 210, 240, 255]);
+circle(bx + 43, by - 15, 7, [255, 210, 240, 255]);
+ellipse(bx, by + 2, 6, 20, [70, 50, 90, 255]);
+line(bx - 3, by - 16, bx - 16, by - 34, 3, [70, 50, 90, 255]);
+line(bx + 3, by - 16, bx + 16, by - 34, 3, [70, 50, 90, 255]);
+circle(bx - 17, by - 35, 4, [70, 50, 90, 255]);
+circle(bx + 17, by - 35, 4, [70, 50, 90, 255]);
+
+// fur strokes on head/body edges + golden rim light (sun side = left)
+for (let i = 0; i < 260; i++) {
+  const a = rnd() * Math.PI * 2;
+  const onHead = rnd() < 0.6;
+  const cx = onHead ? 512 : 512, cy = onHead ? 470 : 800;
+  const rx = onHead ? 258 : 215, ry = onHead ? 222 : 160;
+  const x = cx + Math.cos(a) * rx * (0.9 + rnd() * 0.1), y = cy + Math.sin(a) * ry * (0.9 + rnd() * 0.1);
+  const rim = Math.cos(a) < -0.3;
+  line(x, y, x + Math.cos(a) * 10, y + Math.sin(a) * 10, 2, rim ? [255, 226, 150, 170] : [220, 168, 96, 120]);
 }
+// red ball beside front paw
+circle(196, 918, 56, [70, 120, 60, 70]);
+circle(196, 908, 54, [232, 76, 76, 255]);
+ellipse(196, 908, 54, 18, [255, 255, 255, 255]);
+ellipse(176, 884, 16, 10, [255, 200, 200, 200]);
+// floating hearts
+heart(150, 420, 20, [255, 130, 160, 220]);
+heart(880, 470, 16, [255, 130, 160, 200]);
+heart(840, 380, 12, [255, 160, 180, 180]);
+heart(190, 540, 12, [255, 160, 180, 170]);
 
-const pupCrcTable = (() => {
-  const tab = new Int32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    tab[n] = c;
-  }
-  return tab;
-})();
-
-function pupCrc(buf: Uint8Array): number {
+// ---------- PNG encode ----------
+const crcTable = new Int32Array(256);
+for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; crcTable[n] = c; }
+function crc32(buf: Uint8Array): number {
   let c = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) c = pupCrcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
   return (c ^ 0xffffffff) >>> 0;
 }
-
-function pupChunk(type: string, data: Uint8Array): Uint8Array {
+function chunk(type: string, data: Uint8Array): Uint8Array {
   const out = new Uint8Array(12 + data.length);
   const dv = new DataView(out.buffer);
   dv.setUint32(0, data.length);
   for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
   out.set(data, 8);
-  dv.setUint32(8 + data.length, pupCrc(out.subarray(4, 8 + data.length)));
+  dv.setUint32(8 + data.length, crc32(out.subarray(4, 8 + data.length)));
   return out;
 }
-
-function pupPaeth(a: number, b: number, c: number): number {
-  const p = a + b - c;
-  const pa = Math.abs(p - a);
-  const pb = Math.abs(p - b);
-  const pc = Math.abs(p - c);
-  if (pa <= pb && pa <= pc) return a;
-  if (pb <= pc) return b;
-  return c;
-}
-
-function pupEncodePng(): Uint8Array {
-  const stride = pupW * 4;
-  const raw = new Uint8Array(pupH * (stride + 1));
-  for (let y = 0; y < pupH; y++) {
-    const ro = y * (stride + 1);
-    raw[ro] = 4;
-    for (let x = 0; x < stride; x++) {
-      const cur = pupBuf[y * stride + x];
-      const left = x >= 4 ? pupBuf[y * stride + x - 4] : 0;
-      const up = y > 0 ? pupBuf[(y - 1) * stride + x] : 0;
-      const upLeft = y > 0 && x >= 4 ? pupBuf[(y - 1) * stride + x - 4] : 0;
-      raw[ro + 1 + x] = (cur - pupPaeth(left, up, upLeft)) & 0xff;
-    }
-  }
-  const idat = pupZ(raw, { level: 9 });
-  const ihdr = new Uint8Array(13);
-  const dv = new DataView(ihdr.buffer);
-  dv.setUint32(0, pupW);
-  dv.setUint32(4, pupH);
-  ihdr[8] = 8;
-  ihdr[9] = 6;
-  const sig = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
-  const parts = [sig, pupChunk("IHDR", ihdr), pupChunk("IDAT", idat), pupChunk("IEND", new Uint8Array(0))];
-  let total = 0;
-  for (const p of parts) total += p.length;
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const p of parts) {
-    out.set(p, off);
-    off += p.length;
-  }
-  return out;
-}
-
-function pupDraw(): void {
-  const rnd = pupSeed(20261206);
-  const bgTop: PupCol = [255, 205, 180];
-  const bgBot: PupCol = [255, 238, 214];
-  for (let y = 0; y < pupH; y++) {
-    const c = pupMix(bgTop, bgBot, y / pupH);
-    for (let x = 0; x < pupW; x++) pupPlot(x, y, c, 1);
-  }
-  for (let i = 0; i < 46; i++) {
-    const bx = rnd() * pupW;
-    const by = rnd() * pupH * 0.85;
-    const br = 14 + rnd() * 60;
-    const warm = rnd() > 0.5;
-    pupCircle(bx, by, br, warm ? [255, 255, 255] : [255, 190, 200], 0.05 + rnd() * 0.07, br * 0.6);
-  }
-  for (let y = 872; y < pupH; y++) {
-    const t = (y - 872) / (pupH - 872);
-    const c = pupMix([252, 214, 224], [248, 196, 210], t);
-    for (let x = 0; x < pupW; x++) pupPlot(x, y, c, 1);
-  }
-  pupEllipse(512, 872, 620, 26, 0, [252, 214, 224], [252, 214, 224], 1, 10);
-  for (let i = 0; i < 26; i++) {
-    pupCircle(rnd() * pupW, 895 + rnd() * 115, 7 + rnd() * 8, [255, 255, 255], 0.5, 3);
-  }
-
-  const hx = 512;
-  const hy = 492;
-  const tilt = -0.07;
-  const ca = Math.cos(tilt);
-  const sa = Math.sin(tilt);
-  const hp = (dx: number, dy: number): [number, number] => [hx + dx * ca - dy * sa, hy + dx * sa + dy * ca];
-
-  const fur: PupCol = [242, 193, 122];
-  const furLight: PupCol = [250, 214, 152];
-  const furDark: PupCol = [219, 156, 84];
-  const cream: PupCol = [255, 243, 219];
-  const earIn: PupCol = [248, 199, 168];
-
-  pupEllipse(hx + 10, hy + 26, 352, 322, tilt, [238, 178, 140], [238, 178, 140], 0.35, 40);
-
-  const earL = hp(-318, -40);
-  pupEllipse(earL[0], earL[1], 108, 196, tilt + 0.28, furDark, [202, 138, 70], 1, 0);
-  const earLi = hp(-322, -18);
-  pupEllipse(earLi[0], earLi[1], 62, 140, tilt + 0.28, earIn, [240, 178, 148], 0.9, 6);
-  const earR = hp(318, -40);
-  pupEllipse(earR[0], earR[1], 108, 196, tilt - 0.28, furDark, [202, 138, 70], 1, 0);
-  const earRi = hp(322, -18);
-  pupEllipse(earRi[0], earRi[1], 62, 140, tilt - 0.28, earIn, [240, 178, 148], 0.9, 6);
-
-  const chest = hp(0, 330);
-  pupEllipse(chest[0], chest[1], 240, 130, tilt, cream, [250, 230, 196], 1, 8);
-
-  pupEllipse(hx, hy, 336, 304, tilt, furLight, fur, 1, 0);
-  const blaze = hp(0, -138);
-  pupEllipse(blaze[0], blaze[1], 74, 138, tilt, cream, [255, 240, 210], 0.55, 30);
-  const chL = hp(-262, 120);
-  pupEllipse(chL[0], chL[1], 90, 120, tilt + 0.3, [236, 178, 104], [236, 178, 104], 0.35, 30);
-  const chR = hp(262, 120);
-  pupEllipse(chR[0], chR[1], 90, 120, tilt - 0.3, [236, 178, 104], [236, 178, 104], 0.35, 30);
-  const tuftBase = hp(0, -296);
-  pupStroke([tuftBase, hp(-26, -352), hp(-52, -366)], 15, 3, furLight, 1);
-  pupStroke([tuftBase, hp(6, -360), hp(16, -384)], 16, 3, furLight, 1);
-  pupStroke([tuftBase, hp(34, -348), hp(62, -356)], 14, 3, furLight, 1);
-
-  const muz = hp(0, 128);
-  pupEllipse(muz[0], muz[1], 158, 110, tilt, cream, [253, 234, 200], 1, 4);
-
-  for (const sgn of [-1, 1]) {
-    const ex = sgn * 142;
-    const ey = -26;
-    const e = hp(ex, ey);
-    pupEllipse(e[0], e[1], 68, 86, tilt, [74, 48, 34], [44, 28, 20], 1, 0);
-    pupEllipse(e[0], e[1] + 28, 48, 46, tilt, [120, 82, 52], [120, 82, 52], 0.55, 18);
-    const h1 = hp(ex - 22, ey - 28);
-    pupCircle(h1[0], h1[1], 22, [255, 255, 255], 0.98, 2);
-    const h2 = hp(ex + 20, ey + 30);
-    pupCircle(h2[0], h2[1], 9, [255, 255, 255], 0.9, 1);
-    const h3 = hp(ex + 8, ey - 54);
-    pupCircle(h3[0], h3[1], 6, [255, 255, 255], 0.7, 1);
-    const lidPts: Array<[number, number]> = [];
-    for (let k = 0; k <= 8; k++) {
-      const th = Math.PI * (1.06 + (0.88 * k) / 8);
-      lidPts.push(hp(ex + 70 * Math.cos(th), ey + 88 * Math.sin(th)));
-    }
-    pupStroke(lidPts, 6, 6, [170, 116, 64], 0.8);
-    for (let i = 0; i < 3; i++) {
-      const la = hp(ex + sgn * 60, ey - 40 + i * 11);
-      const lb = hp(ex + sgn * 78, ey - 52 + i * 13);
-      pupStroke([la, lb], 4.5, 1.5, [90, 58, 36], 0.9);
-    }
-    const brow = hp(ex, ey - 118);
-    pupEllipse(brow[0], brow[1], 32, 15, tilt, [255, 243, 219], [255, 243, 219], 0.35, 10);
-  }
-
-  const nose = hp(0, 84);
-  pupEllipse(nose[0], nose[1], 48, 34, tilt, [96, 62, 54], [62, 38, 34], 1, 0);
-  const noseH = hp(-14, 72);
-  pupEllipse(noseH[0], noseH[1], 14, 8, tilt - 0.4, [255, 255, 255], [255, 255, 255], 0.55, 3);
-  pupStroke([hp(0, 112), hp(0, 128)], 5, 5, [150, 100, 80], 0.9);
-  pupStroke([hp(-24, 134), hp(0, 130), hp(24, 134)], 4.5, 4.5, [150, 100, 80], 0.85);
-  const ton = hp(0, 160);
-  pupEllipse(ton[0], ton[1], 33, 42, tilt, [250, 148, 164], [240, 116, 140], 1, 0);
-  pupStroke([hp(0, 136), hp(0, 188)], 4, 3, [222, 96, 122], 0.8);
-  const tonH = hp(-11, 150);
-  pupEllipse(tonH[0], tonH[1], 9, 15, tilt, [255, 255, 255], [255, 255, 255], 0.35, 4);
-
-  const blL = hp(-222, 104);
-  pupEllipse(blL[0], blL[1], 58, 34, tilt + 0.2, [250, 158, 158], [250, 158, 158], 0.45, 22);
-  const blR = hp(222, 104);
-  pupEllipse(blR[0], blR[1], 58, 34, tilt - 0.2, [250, 158, 158], [250, 158, 158], 0.45, 22);
-
-  const pawC: [number, number] = [828, 652];
-  pupEllipse(pawC[0] + 58, pawC[1] + 96, 84, 108, -0.5, fur, furDark, 1, 0);
-  pupEllipse(pawC[0], pawC[1], 108, 98, -0.2, furLight, fur, 1, 0);
-  pupEllipse(pawC[0], pawC[1] + 18, 58, 46, -0.1, [248, 150, 162], [240, 124, 142], 1, 0);
-  const toeOff: Array<[number, number, number]> = [[-66, -52, 21], [-24, -72, 24], [22, -74, 24], [64, -54, 21]];
-  for (const [tx, ty, tr] of toeOff) {
-    pupCircle(pawC[0] + tx, pawC[1] + ty, tr, [248, 150, 162], 1, 0);
-  }
-  pupEllipse(318, 832, 46, 68, 0.25, fur, furDark, 1, 0);
-  pupEllipse(296, 888, 80, 48, 0.12, furLight, fur, 1, 0);
-  pupEllipse(296, 896, 38, 24, 0.08, [248, 150, 162], [240, 124, 142], 0.95, 0);
-  pupCircle(262, 862, 13, [248, 150, 162], 0.95, 0);
-  pupCircle(296, 854, 14, [248, 150, 162], 0.95, 0);
-  pupCircle(330, 862, 13, [248, 150, 162], 0.95, 0);
-
-  pupHeart(148, 168, 30, [245, 120, 145], 0.85);
-  pupHeart(886, 138, 22, [245, 120, 145], 0.8);
-  pupHeart(806, 286, 14, [250, 150, 165], 0.75);
-  pupHeart(196, 330, 15, [250, 150, 165], 0.7);
-  pupSparkle(232, 116, 26, [255, 255, 255], 0.9);
-  pupSparkle(918, 392, 20, [255, 255, 255], 0.85);
-  pupSparkle(96, 470, 16, [255, 255, 255], 0.8);
-  pupSparkle(700, 96, 15, [255, 255, 255], 0.75);
-
-  for (let y = 0; y < pupH; y++) {
-    for (let x = 0; x < pupW; x++) {
-      const dx = (x - 512) / 512;
-      const dy = (y - 512) / 512;
-      const d = Math.sqrt(dx * dx + dy * dy);
-      const v = Math.max(0, Math.min(1, (d - 0.95) * 0.55));
-      if (v > 0) pupPlot(x, y, [214, 150, 110], v * 0.16);
-    }
-  }
-}
-
-pupDraw();
-const pupOutDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
-pupMk(pupOutDir, { recursive: true });
-pupWr(pupOutDir + "/entry.png", pupEncodePng());
+const raw = new Uint8Array(H * (1 + W * 4));
+for (let y = 0; y < H; y++) raw.set(px.subarray(y * W * 4, (y + 1) * W * 4), y * (1 + W * 4) + 1);
+const ihdr = new Uint8Array(13);
+const idv = new DataView(ihdr.buffer);
+idv.setUint32(0, W); idv.setUint32(4, H);
+ihdr[8] = 8; ihdr[9] = 6;
+const sig = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+const parts = [sig, chunk("IHDR", ihdr), chunk("IDAT", deflateSync(raw, { level: 9 })), chunk("IEND", new Uint8Array(0))];
+const png = new Uint8Array(parts.reduce((s, p) => s + p.length, 0));
+let off = 0;
+for (const p of parts) { png.set(p, off); off += p.length; }
+const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
+mkdirSync(outDir, { recursive: true });
+writeFileSync(`${outDir}/entry.png`, png);
+console.log(`wrote ${outDir}/entry.png (${png.length} bytes)`);
