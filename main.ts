@@ -1,423 +1,329 @@
-import { mkdirSync, writeFileSync } from "node:fs";
-import { deflateSync } from "node:zlib";
-import { join } from "node:path";
+import { deflateSync as pupZ } from "node:zlib";
+import { mkdirSync as pupMk, writeFileSync as pupWr } from "node:fs";
 
-// Draw the Cutest Puppy — a golden puppy in a woven basket, drawn entirely
-// with code: signed-distance shapes, gradients and seeded fur strokes are
-// rasterised at 2x and box-downsampled to a 1024x1024 PNG.
+const pupW = 1024;
+const pupH = 1024;
+const pupBuf = new Uint8ClampedArray(pupW * pupH * 4);
 
-const OUT = process.env.MAKEFUN_OUTPUT_DIR || "/output";
-const SS = 2; // supersampling factor
-const W = 1024 * SS;
-const H = 1024 * SS;
-const px = new Uint8ClampedArray(W * H * 4);
+type PupCol = [number, number, number];
 
-type RGBA = [number, number, number, number];
-const C = (hex: string, a = 1): RGBA => [
-  parseInt(hex.slice(1, 3), 16),
-  parseInt(hex.slice(3, 5), 16),
-  parseInt(hex.slice(5, 7), 16),
-  Math.round(a * 255),
-];
-
-// Seeded PRNG so every run paints the identical picture.
-let seed = 0x9e3779b9;
-function rnd(): number {
-  seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5;
-  return ((seed >>> 0) % 100000) / 100000;
+function pupSeed(seedIn: number): () => number {
+  let s = seedIn >>> 0;
+  return () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = s;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
 }
 
-function blend(x: number, y: number, c: RGBA): void {
-  if (x < 0 || y < 0 || x >= W || y >= H) return;
-  const i = (y * W + x) * 4;
-  const a = c[3] / 255;
-  px[i] = c[0] * a + px[i] * (1 - a);
-  px[i + 1] = c[1] * a + px[i + 1] * (1 - a);
-  px[i + 2] = c[2] * a + px[i + 2] * (1 - a);
-  px[i + 3] = 255;
+function pupMix(a: PupCol, b: PupCol, t: number): PupCol {
+  return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
 }
 
-function setPx(x: number, y: number, c: RGBA): void {
-  if (x < 0 || y < 0 || x >= W || y >= H) return;
-  const i = (y * W + x) * 4;
-  px[i] = c[0]; px[i + 1] = c[1]; px[i + 2] = c[2]; px[i + 3] = 255;
+function pupPlot(x: number, y: number, c: PupCol, a: number): void {
+  if (a <= 0) return;
+  const xi = x | 0;
+  const yi = y | 0;
+  if (xi < 0 || yi < 0 || xi >= pupW || yi >= pupH) return;
+  const i = (yi * pupW + xi) * 4;
+  const ia = 1 - a;
+  pupBuf[i] = c[0] * a + pupBuf[i] * ia;
+  pupBuf[i + 1] = c[1] * a + pupBuf[i + 1] * ia;
+  pupBuf[i + 2] = c[2] * a + pupBuf[i + 2] * ia;
+  pupBuf[i + 3] = 255;
 }
 
-const S = (v: number) => v * SS;
-
-// Soft-edged ellipse; `soft` (0..1) fades alpha towards the rim.
-function ellipse(cx: number, cy: number, rx: number, ry: number, c: RGBA, soft = 0, rot = 0): void {
-  cx = S(cx); cy = S(cy); rx = S(rx); ry = S(ry);
-  const cos = Math.cos(rot), sin = Math.sin(rot);
-  const ext = Math.max(rx, ry) + 2;
-  const x0 = Math.max(0, Math.floor(cx - ext)), x1 = Math.min(W - 1, Math.ceil(cx + ext));
-  const y0 = Math.max(0, Math.floor(cy - ext)), y1 = Math.min(H - 1, Math.ceil(cy + ext));
+function pupEllipse(cx: number, cy: number, rx: number, ry: number, ang: number, cTop: PupCol, cBot: PupCol, alpha: number, soft: number): void {
+  const ca = Math.cos(ang);
+  const sa = Math.sin(ang);
+  const ext = Math.max(rx, ry) + soft + 2;
+  const x0 = Math.max(0, Math.floor(cx - ext));
+  const x1 = Math.min(pupW - 1, Math.ceil(cx + ext));
+  const y0 = Math.max(0, Math.floor(cy - ext));
+  const y1 = Math.min(pupH - 1, Math.ceil(cy + ext));
+  const edge = Math.min(rx, ry);
   for (let y = y0; y <= y1; y++) {
     for (let x = x0; x <= x1; x++) {
-      const dx = x - cx, dy = y - cy;
-      const u = (dx * cos + dy * sin) / rx;
-      const v = (-dx * sin + dy * cos) / ry;
-      const d = u * u + v * v;
-      if (d > 1) continue;
-      let a = c[3];
+      const dx = x - cx;
+      const dy = y - cy;
+      const lx = dx * ca + dy * sa;
+      const ly = -dx * sa + dy * ca;
+      const d = Math.sqrt((lx / rx) * (lx / rx) + (ly / ry) * (ly / ry));
+      let cov: number;
       if (soft > 0) {
-        const t = Math.sqrt(d);
-        const fade = Math.min(1, Math.max(0, (1 - t) / soft));
-        a = Math.round(a * fade * fade * (3 - 2 * fade));
+        cov = Math.max(0, Math.min(1, (1 - d) * (edge / soft) + 0.5));
+      } else {
+        cov = Math.max(0, Math.min(1, (1 - d) * edge + 0.5));
       }
-      if (a > 0) blend(x, y, [c[0], c[1], c[2], a]);
+      if (cov <= 0) continue;
+      const gt = Math.max(0, Math.min(1, (ly / ry + 1) / 2));
+      pupPlot(x, y, pupMix(cTop, cBot, gt), cov * alpha);
     }
   }
 }
 
-function circle(cx: number, cy: number, r: number, c: RGBA, soft = 0): void {
-  ellipse(cx, cy, r, r, c, soft);
+function pupCircle(cx: number, cy: number, r: number, c: PupCol, alpha: number, soft: number): void {
+  pupEllipse(cx, cy, r, r, 0, c, c, alpha, soft);
 }
 
-// Thick round-capped line segment.
-function line(x1: number, y1: number, x2: number, y2: number, w: number, c: RGBA): void {
-  x1 = S(x1); y1 = S(y1); x2 = S(x2); y2 = S(y2); w = S(w) / 2;
-  const vx = x2 - x1, vy = y2 - y1;
-  const len2 = vx * vx + vy * vy || 1;
-  const x0 = Math.max(0, Math.floor(Math.min(x1, x2) - w - 1));
-  const x1b = Math.min(W - 1, Math.ceil(Math.max(x1, x2) + w + 1));
-  const y0 = Math.max(0, Math.floor(Math.min(y1, y2) - w - 1));
-  const y1b = Math.min(H - 1, Math.ceil(Math.max(y1, y2) + w + 1));
-  for (let y = y0; y <= y1b; y++) {
-    for (let x = x0; x <= x1b; x++) {
-      let t = ((x - x1) * vx + (y - y1) * vy) / len2;
-      t = Math.min(1, Math.max(0, t));
-      const dx = x - (x1 + t * vx), dy = y - (y1 + t * vy);
-      if (dx * dx + dy * dy <= w * w) blend(x, y, c);
+function pupStroke(pts: Array<[number, number]>, r0: number, r1: number, c: PupCol, alpha: number): void {
+  const n = pts.length;
+  for (let i = 0; i < n - 1; i++) {
+    const ax = pts[i][0];
+    const ay = pts[i][1];
+    const bx = pts[i + 1][0];
+    const by = pts[i + 1][1];
+    const steps = Math.max(2, Math.ceil(Math.hypot(bx - ax, by - ay)));
+    for (let sIdx = 0; sIdx <= steps; sIdx++) {
+      const t = sIdx / steps;
+      const tt = (i + t) / (n - 1);
+      const r = r0 + (r1 - r0) * tt;
+      pupCircle(ax + (bx - ax) * t, ay + (by - ay) * t, r, c, alpha, 0);
     }
   }
 }
 
-// Smooth curve through points (Catmull-Rom), drawn as thick segments.
-function curve(pts: [number, number][], w: number, c: RGBA): void {
-  const P = pts;
-  for (let i = 0; i < P.length - 1; i++) {
-    const p0 = P[Math.max(0, i - 1)], p1 = P[i], p2 = P[i + 1], p3 = P[Math.min(P.length - 1, i + 2)];
-    let prev: [number, number] = p1;
-    for (let s = 1; s <= 16; s++) {
-      const t = s / 16, t2 = t * t, t3 = t2 * t;
-      const x = 0.5 * (2 * p1[0] + (-p0[0] + p2[0]) * t + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2 + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3);
-      const y = 0.5 * (2 * p1[1] + (-p0[1] + p2[1]) * t + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2 + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3);
-      line(prev[0], prev[1], x, y, w, c);
-      prev = [x, y];
-    }
-  }
-}
-
-// Filled polygon (points in canvas coordinates).
-function poly(pts: [number, number][], c: RGBA): void {
-  const P = pts.map(([x, y]) => [S(x), S(y)] as [number, number]);
-  let minY = Infinity, maxY = -Infinity, minX = Infinity, maxX = -Infinity;
-  for (const [x, y] of P) { minY = Math.min(minY, y); maxY = Math.max(maxY, y); minX = Math.min(minX, x); maxX = Math.max(maxX, x); }
-  const x0 = Math.max(0, Math.floor(minX)), x1 = Math.min(W - 1, Math.ceil(maxX));
-  const y0 = Math.max(0, Math.floor(minY)), y1 = Math.min(H - 1, Math.ceil(maxY));
+function pupHeart(cx: number, cy: number, size: number, c: PupCol, alpha: number): void {
+  const x0 = Math.max(0, Math.floor(cx - size * 1.3));
+  const x1 = Math.min(pupW - 1, Math.ceil(cx + size * 1.3));
+  const y0 = Math.max(0, Math.floor(cy - size * 1.3));
+  const y1 = Math.min(pupH - 1, Math.ceil(cy + size * 1.3));
   for (let y = y0; y <= y1; y++) {
     for (let x = x0; x <= x1; x++) {
-      let inside = false;
-      for (let i = 0, j = P.length - 1; i < P.length; j = i++) {
-        const [xi, yi] = P[i], [xj, yj] = P[j];
-        if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
-      }
-      if (inside) blend(x, y, c);
+      const nx = (x - cx) / size;
+      const ny = -(y - cy) / size;
+      const v = Math.pow(nx * nx + ny * ny - 1, 3) - nx * nx * ny * ny * ny;
+      const cov = Math.max(0, Math.min(1, 0.5 - v * size * 0.35));
+      if (cov > 0) pupPlot(x, y, c, cov * alpha);
     }
   }
 }
 
-// Parametric blob outline -> filled shape.
-function blob(cx: number, cy: number, rx: number, ry: number, wobble: number, c: RGBA, phase = 0): void {
-  const pts: [number, number][] = [];
-  for (let i = 0; i < 48; i++) {
-    const a = (i / 48) * Math.PI * 2;
-    const w = 1 + wobble * Math.sin(a * 3 + phase) + wobble * 0.5 * Math.sin(a * 5 + phase * 2);
-    pts.push([cx + Math.cos(a) * rx * w, cy + Math.sin(a) * ry * w]);
+function pupSparkle(cx: number, cy: number, r: number, c: PupCol, alpha: number): void {
+  pupEllipse(cx, cy, r * 0.22, r, 0, c, c, alpha, r * 0.35);
+  pupEllipse(cx, cy, r, r * 0.22, 0, c, c, alpha, r * 0.35);
+  pupCircle(cx, cy, r * 0.18, c, alpha, 0);
+}
+
+const pupCrcTable = (() => {
+  const tab = new Int32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    tab[n] = c;
   }
-  poly(pts, c);
-}
+  return tab;
+})();
 
-// Heart centred at (cx, cy) with half-width r.
-function heart(cx: number, cy: number, r: number, c: RGBA): void {
-  const pts: [number, number][] = [];
-  for (let i = 0; i <= 40; i++) {
-    const t = (i / 40) * Math.PI * 2;
-    const x = 16 * Math.sin(t) ** 3;
-    const y = 13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t);
-    pts.push([cx + (x / 16) * r, cy - (y / 16) * r]);
-  }
-  poly(pts, c);
-}
-
-// Four-point sparkle.
-function sparkle(cx: number, cy: number, r: number, c: RGBA): void {
-  poly([[cx, cy - r], [cx + r * 0.22, cy - r * 0.22], [cx + r, cy], [cx + r * 0.22, cy + r * 0.22], [cx, cy + r], [cx - r * 0.22, cy + r * 0.22], [cx - r, cy], [cx - r * 0.22, cy - r * 0.22]], c);
-}
-
-// ---------------- background ----------------
-for (let y = 0; y < H; y++) {
-  const t = y / H;
-  const r = 255 - 18 * t, g = 244 - 34 * t, b = 222 - 46 * t;
-  for (let x = 0; x < W; x++) {
-    const dx = (x - W / 2) / W, dy = (y - H * 0.42) / H;
-    const glow = Math.max(0, 1 - Math.sqrt(dx * dx + dy * dy) * 1.9);
-    setPx(x, y, [Math.min(255, r + glow * 14), Math.min(255, g + glow * 12), Math.min(255, b + glow * 10), 255]);
-  }
-}
-// soft bokeh
-for (let i = 0; i < 30; i++) {
-  const x = rnd() * 1024, y = rnd() * 1024, r = 10 + rnd() * 62;
-  const warm = rnd() > 0.5;
-  circle(x, y, r, C(warm ? "#ffd9a8" : "#ffffff", 0.05 + rnd() * 0.09), 0.9);
-}
-for (let i = 0; i < 8; i++) {
-  const x = rnd() * 1024, y = rnd() * 700, r = 14 + rnd() * 30;
-  ellipse(x, y, r, r, C("#ffffff", 0.16), 0.25);
-  ellipse(x, y, r * 0.78, r * 0.78, C("#ffeeda", 0.10), 0.4);
-}
-
-// ground shadow
-ellipse(512, 905, 350, 58, C("#b4763a", 0.20), 0.85);
-ellipse(512, 898, 290, 44, C("#9c5f2c", 0.16), 0.85);
-
-// ---------------- puppy chest (behind the basket) ----------------
-ellipse(512, 700, 205, 150, C("#eaa54e"));            // chest behind basket
-ellipse(512, 712, 168, 118, C("#f6c177"));            // lighter chest
-// chest fluff zigzag
-for (let i = 0; i < 9; i++) {
-  const x = 408 + i * 26;
-  curve([[x, 640], [x + 8, 668], [x + 16, 642]], 7, C("#ffd9a0", 0.8));
-}
-
-// ---------------- basket (behind puppy body) ----------------
-// body: woven trapezoid
-const basketTop = 706, basketBot = 936;
-function basketHalf(y: number): number {
-  const t = (y - basketTop) / (basketBot - basketTop);
-  return 272 - 52 * t + 10 * Math.sin(t * Math.PI);
-}
-{
-  const pts: [number, number][] = [];
-  for (let y = basketTop; y <= basketBot; y += 12) pts.push([512 - basketHalf(y), y]);
-  for (let y = basketBot; y >= basketTop; y -= 12) pts.push([512 + basketHalf(y), y]);
-  poly(pts, C("#c08347"));
-  // horizontal weave bands
-  for (let row = 0, y = basketTop + 16; y < basketBot - 6; row++, y += 27) {
-    const half = basketHalf(y) - 4;
-    line(512 - half, y, 512 + half, y, 15, C(row % 2 ? "#b97a3e" : "#cf9250", 0.85));
-    // vertical strand ticks, staggered per row
-    for (let x = 512 - half + 14 + (row % 2) * 22; x < 512 + half - 8; x += 44) {
-      line(x, y - 11, x, y + 11, 9, C(row % 2 ? "#a96c34" : "#bd8043", 0.8));
-    }
-  }
-  // side shading
-  ellipse(258, 825, 34, 130, C("#8a5527", 0.22), 0.9);
-  ellipse(766, 825, 34, 130, C("#8a5527", 0.22), 0.9);
-  ellipse(512, 930, 230, 26, C("#7c4c22", 0.25), 0.9);
-}
-
-// blanket draped over the front-left of the basket
-blob(330, 800, 128, 92, 0.05, C("#e58aa5"), 1.2);
-blob(330, 792, 122, 86, 0.05, C("#f7c9d4"), 1.2);
-curve([[252, 758], [300, 800], [292, 862]], 6, C("#e58aa5", 0.55));
-curve([[330, 744], [352, 806], [340, 868]], 6, C("#e58aa5", 0.5));
-curve([[402, 756], [400, 812], [386, 862]], 6, C("#e58aa5", 0.45));
-heart(332, 806, 17, C("#e86a92", 0.75));
-
-// ---------------- ears ----------------
-// left ear (viewer left): long floppy
-blob(288, 392, 78, 168, 0.06, C("#c97e2e"), 0.4);
-blob(288, 392, 70, 158, 0.06, C("#dd9439"), 0.4);
-blob(292, 410, 44, 118, 0.05, C("#f2b878"), 0.4);
-blob(294, 424, 30, 88, 0.05, C("#eaa27a", 0.85), 0.4);
-// right ear with a folded-forward tip
-blob(736, 392, 78, 168, 0.06, C("#c97e2e"), 2.1);
-blob(736, 392, 70, 158, 0.06, C("#dd9439"), 2.1);
-blob(732, 410, 44, 118, 0.05, C("#f2b878"), 2.1);
-blob(730, 424, 30, 88, 0.05, C("#eaa27a", 0.85), 2.1);
-// folded tip flap over the top of the right ear
-blob(744, 282, 62, 44, 0.04, C("#c97e2e"), 0.8);
-blob(744, 278, 56, 39, 0.04, C("#f2b878"), 0.8);
-blob(744, 284, 38, 24, 0.04, C("#f9cd8a"), 0.8);
-curve([[700, 306], [744, 322], [788, 304]], 6, C("#c97e2e", 0.55));
-
-// ---------------- head ----------------
-ellipse(512, 438, 262, 238, C("#c97e2e"));            // outline pass
-ellipse(512, 434, 254, 230, C("#f0ac52"));            // head base
-ellipse(512, 408, 232, 204, C("#f5b95f", 0.9));       // warm mid-tone
-ellipse(512, 330, 168, 108, C("#ffd9a0", 0.75), 0.6); // forehead light
-ellipse(356, 520, 92, 120, C("#e89b3f", 0.35), 0.8);  // cheek shading
-ellipse(668, 520, 92, 120, C("#e89b3f", 0.35), 0.8);
-// forehead tuft
-curve([[478, 228], [470, 196], [452, 182]], 11, C("#f6c177"));
-curve([[512, 220], [512, 184], [524, 166]], 12, C("#f6c177"));
-curve([[546, 228], [556, 196], [574, 184]], 11, C("#f6c177"));
-curve([[512, 222], [506, 192], [492, 176]], 7, C("#ffd9a0"));
-
-// muzzle
-ellipse(512, 548, 158, 110, C("#e8a558"));
-ellipse(512, 544, 150, 102, C("#ffe9c9"));
-ellipse(512, 522, 108, 66, C("#fff3da", 0.9), 0.5);
-// blush
-ellipse(322, 540, 48, 27, C("#ff9d9d", 0.38), 0.9);
-ellipse(702, 540, 48, 27, C("#ff9d9d", 0.38), 0.9);
-
-// nose
-ellipse(512, 516, 47, 33, C("#4a2c20"));
-ellipse(512, 508, 40, 24, C("#5d3a2a"));
-ellipse(495, 502, 15, 8, C("#ffffff", 0.55), 0.5, -0.4);
-// mouth + tongue
-line(512, 548, 512, 562, 6, C("#7c4a30"));
-curve([[512, 562], [486, 580], [458, 576]], 6, C("#7c4a30"));
-curve([[512, 562], [538, 580], [566, 576]], 6, C("#7c4a30"));
-blob(512, 600, 36, 42, 0.03, C("#e86a92"));
-blob(512, 596, 31, 37, 0.03, C("#ff8fa3"));
-line(512, 574, 512, 622, 5, C("#e86a92", 0.8));
-ellipse(500, 588, 9, 16, C("#ffb3c2", 0.8), 0.6, 0.3);
-// muzzle freckles
-for (const [x, y] of [[452, 528], [438, 544], [462, 546], [572, 528], [586, 544], [562, 546]] as [number, number][]) {
-  circle(x, y, 3.2, C("#c98d54", 0.7));
-}
-
-// eyes — big, round, glossy
-function eye(cx: number, cy: number, flip: number): void {
-  ellipse(cx, cy - 66, 44, 20, C("#ffd9a0", 0.55), 0.7, flip * 0.15); // brow patch
-  ellipse(cx, cy, 37, 45, C("#2e1a10"));
-  ellipse(cx, cy + 4, 31, 38, C("#4a2c18"));
-  ellipse(cx, cy + 8, 24, 30, C("#6b4423"));
-  ellipse(cx, cy + 2, 15, 20, C("#1c0f08"));
-  circle(cx - 11, cy - 15, 11, C("#ffffff", 0.97));
-  circle(cx + 12, cy + 14, 5.5, C("#ffffff", 0.85));
-  circle(cx + 14, cy - 20, 3.5, C("#ffe9c9", 0.9));
-  // upper lid line + lashes
-  curve([[cx - 36, cy - 26], [cx, cy - 46], [cx + 36, cy - 26]], 7, C("#3a2417"));
-  line(cx + flip * 34, cy - 30, cx + flip * 48, cy - 42, 5, C("#3a2417"));
-  line(cx + flip * 38, cy - 18, cx + flip * 52, cy - 24, 5, C("#3a2417"));
-}
-eye(402, 448, -1);
-eye(622, 448, 1);
-
-// fur strokes around the head rim and ears
-for (let i = 0; i < 150; i++) {
-  const a = rnd() * Math.PI * 2;
-  const rx = 254, ry = 230;
-  const x = 512 + Math.cos(a) * rx * (0.9 + rnd() * 0.09);
-  const y = 434 + Math.sin(a) * ry * (0.9 + rnd() * 0.09);
-  const len = 10 + rnd() * 16;
-  const dx = Math.cos(a), dy = Math.sin(a);
-  line(x, y, x + dx * len * 0.4 - dy * len * 0.25, y + dy * len * 0.4 + dx * len * 0.25, 3.5,
-    C(rnd() > 0.5 ? "#ffd9a0" : "#e89b3f", 0.16 + rnd() * 0.16));
-}
-for (let i = 0; i < 60; i++) {
-  const left = i % 2 === 0;
-  const x = (left ? 288 : 736) + (rnd() - 0.5) * 90;
-  const y = 300 + rnd() * 220;
-  line(x, y, x + (rnd() - 0.5) * 10, y + 12 + rnd() * 14, 3.5, C("#c97e2e", 0.14 + rnd() * 0.14));
-}
-
-// ---------------- basket rim + paws (in front) ----------------
-ellipse(512, 712, 276, 50, C("#a96c34"));
-ellipse(512, 706, 276, 46, C("#bd8043"));
-ellipse(512, 700, 258, 38, C("#cf9250"));
-curve([[262, 690], [512, 664], [762, 690]], 7, C("#e5b06a", 0.85));
-// rim weave ticks
-for (let x = 268; x < 760; x += 34) {
-  const t = (x - 512) / 264;
-  const y = 706 - 30 * (1 - t * t);
-  line(x, y - 8, x, y + 12, 7, C("#a96c34", 0.55));
-}
-
-// paws draped over the rim
-function paw(cx: number, cy: number, tilt: number): void {
-  ellipse(cx, cy + 6, 64, 46, C("#e8a558"), 0, tilt);
-  ellipse(cx, cy, 60, 42, C("#ffd9a0"), 0, tilt);
-  ellipse(cx, cy - 8, 44, 28, C("#ffe9c9"), 0, tilt);
-  for (const dx of [-30, -10, 10, 30]) {
-    line(cx + dx, cy + 16, cx + dx * 1.06, cy + 34, 5, C("#c98d54", 0.85));
-  }
-  ellipse(cx, cy + 18, 13, 9, C("#f2a0b5", 0.9));
-  for (const dx of [-32, -11, 11, 32]) {
-    ellipse(cx + dx, cy + 2, 6.5, 8, C("#f2a0b5", 0.75));
-  }
-}
-paw(356, 724, -0.08);
-paw(668, 724, 0.08);
-
-// ---------------- sparkles & hearts ----------------
-sparkle(168, 236, 20, C("#f2b84b", 0.9));
-sparkle(856, 206, 24, C("#f2b84b", 0.9));
-sparkle(872, 430, 15, C("#f6c177", 0.85));
-sparkle(146, 452, 14, C("#f6c177", 0.85));
-heart(196, 356, 19, C("#ff8fa3", 0.85));
-heart(836, 322, 16, C("#ff8fa3", 0.8));
-heart(866, 560, 12, C("#ffb3c2", 0.8));
-heart(158, 586, 12, C("#ffb3c2", 0.8));
-
-// vignette
-for (let y = 0; y < H; y++) {
-  for (let x = 0; x < W; x++) {
-    const dx = (x - W / 2) / (W / 2), dy = (y - H / 2) / (H / 2);
-    const d = Math.sqrt(dx * dx + dy * dy);
-    if (d > 0.86) {
-      const a = Math.min(0.16, (d - 0.86) * 0.5);
-      blend(x, y, [146, 84, 32, Math.round(a * 255)]);
-    }
-  }
-}
-
-// ---------------- downsample + PNG encode ----------------
-const OW = 1024, OH = 1024;
-const out = new Uint8ClampedArray(OW * OH * 4);
-for (let y = 0; y < OH; y++) {
-  for (let x = 0; x < OW; x++) {
-    let r = 0, g = 0, b = 0;
-    for (let dy = 0; dy < SS; dy++) {
-      for (let dx = 0; dx < SS; dx++) {
-        const i = ((y * SS + dy) * W + (x * SS + dx)) * 4;
-        r += px[i]; g += px[i + 1]; b += px[i + 2];
-      }
-    }
-    const o = (y * OW + x) * 4, n = SS * SS;
-    out[o] = r / n; out[o + 1] = g / n; out[o + 2] = b / n; out[o + 3] = 255;
-  }
-}
-
-const crcTable = new Int32Array(256);
-for (let n = 0; n < 256; n++) {
-  let c = n;
-  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-  crcTable[n] = c;
-}
-function crc32(buf: Buffer): number {
+function pupCrc(buf: Uint8Array): number {
   let c = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  for (let i = 0; i < buf.length; i++) c = pupCrcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
   return (c ^ 0xffffffff) >>> 0;
 }
-function chunk(type: string, data: Buffer): Buffer {
-  const len = Buffer.alloc(4);
-  len.writeUInt32BE(data.length);
-  const body = Buffer.concat([Buffer.from(type, "ascii"), data]);
-  const crc = Buffer.alloc(4);
-  crc.writeUInt32BE(crc32(body));
-  return Buffer.concat([len, body, crc]);
-}
-const raw = Buffer.alloc(OH * (1 + OW * 4));
-for (let y = 0; y < OH; y++) {
-  raw[y * (1 + OW * 4)] = 0;
-  Buffer.from(out.buffer, y * OW * 4, OW * 4).copy(raw, y * (1 + OW * 4) + 1);
-}
-const ihdr = Buffer.alloc(13);
-ihdr.writeUInt32BE(OW, 0);
-ihdr.writeUInt32BE(OH, 4);
-ihdr[8] = 8; ihdr[9] = 6; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
-const png = Buffer.concat([
-  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-  chunk("IHDR", ihdr),
-  chunk("IDAT", deflateSync(raw, { level: 9 })),
-  chunk("IEND", Buffer.alloc(0)),
-]);
 
-mkdirSync(OUT, { recursive: true });
-writeFileSync(join(OUT, "entry.png"), png);
+function pupChunk(type: string, data: Uint8Array): Uint8Array {
+  const out = new Uint8Array(12 + data.length);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, data.length);
+  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+  out.set(data, 8);
+  dv.setUint32(8 + data.length, pupCrc(out.subarray(4, 8 + data.length)));
+  return out;
+}
+
+function pupPaeth(a: number, b: number, c: number): number {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  if (pa <= pb && pa <= pc) return a;
+  if (pb <= pc) return b;
+  return c;
+}
+
+function pupEncodePng(): Uint8Array {
+  const stride = pupW * 4;
+  const raw = new Uint8Array(pupH * (stride + 1));
+  for (let y = 0; y < pupH; y++) {
+    const ro = y * (stride + 1);
+    raw[ro] = 4;
+    for (let x = 0; x < stride; x++) {
+      const cur = pupBuf[y * stride + x];
+      const left = x >= 4 ? pupBuf[y * stride + x - 4] : 0;
+      const up = y > 0 ? pupBuf[(y - 1) * stride + x] : 0;
+      const upLeft = y > 0 && x >= 4 ? pupBuf[(y - 1) * stride + x - 4] : 0;
+      raw[ro + 1 + x] = (cur - pupPaeth(left, up, upLeft)) & 0xff;
+    }
+  }
+  const idat = pupZ(raw, { level: 9 });
+  const ihdr = new Uint8Array(13);
+  const dv = new DataView(ihdr.buffer);
+  dv.setUint32(0, pupW);
+  dv.setUint32(4, pupH);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  const sig = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+  const parts = [sig, pupChunk("IHDR", ihdr), pupChunk("IDAT", idat), pupChunk("IEND", new Uint8Array(0))];
+  let total = 0;
+  for (const p of parts) total += p.length;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+
+function pupDraw(): void {
+  const rnd = pupSeed(20261206);
+  const bgTop: PupCol = [255, 205, 180];
+  const bgBot: PupCol = [255, 238, 214];
+  for (let y = 0; y < pupH; y++) {
+    const c = pupMix(bgTop, bgBot, y / pupH);
+    for (let x = 0; x < pupW; x++) pupPlot(x, y, c, 1);
+  }
+  for (let i = 0; i < 46; i++) {
+    const bx = rnd() * pupW;
+    const by = rnd() * pupH * 0.85;
+    const br = 14 + rnd() * 60;
+    const warm = rnd() > 0.5;
+    pupCircle(bx, by, br, warm ? [255, 255, 255] : [255, 190, 200], 0.05 + rnd() * 0.07, br * 0.6);
+  }
+  for (let y = 872; y < pupH; y++) {
+    const t = (y - 872) / (pupH - 872);
+    const c = pupMix([252, 214, 224], [248, 196, 210], t);
+    for (let x = 0; x < pupW; x++) pupPlot(x, y, c, 1);
+  }
+  pupEllipse(512, 872, 620, 26, 0, [252, 214, 224], [252, 214, 224], 1, 10);
+  for (let i = 0; i < 26; i++) {
+    pupCircle(rnd() * pupW, 895 + rnd() * 115, 7 + rnd() * 8, [255, 255, 255], 0.5, 3);
+  }
+
+  const hx = 512;
+  const hy = 492;
+  const tilt = -0.07;
+  const ca = Math.cos(tilt);
+  const sa = Math.sin(tilt);
+  const hp = (dx: number, dy: number): [number, number] => [hx + dx * ca - dy * sa, hy + dx * sa + dy * ca];
+
+  const fur: PupCol = [242, 193, 122];
+  const furLight: PupCol = [250, 214, 152];
+  const furDark: PupCol = [219, 156, 84];
+  const cream: PupCol = [255, 243, 219];
+  const earIn: PupCol = [248, 199, 168];
+
+  pupEllipse(hx + 10, hy + 26, 352, 322, tilt, [238, 178, 140], [238, 178, 140], 0.35, 40);
+
+  const earL = hp(-318, -40);
+  pupEllipse(earL[0], earL[1], 108, 196, tilt + 0.28, furDark, [202, 138, 70], 1, 0);
+  const earLi = hp(-322, -18);
+  pupEllipse(earLi[0], earLi[1], 62, 140, tilt + 0.28, earIn, [240, 178, 148], 0.9, 6);
+  const earR = hp(318, -40);
+  pupEllipse(earR[0], earR[1], 108, 196, tilt - 0.28, furDark, [202, 138, 70], 1, 0);
+  const earRi = hp(322, -18);
+  pupEllipse(earRi[0], earRi[1], 62, 140, tilt - 0.28, earIn, [240, 178, 148], 0.9, 6);
+
+  const chest = hp(0, 330);
+  pupEllipse(chest[0], chest[1], 240, 130, tilt, cream, [250, 230, 196], 1, 8);
+
+  pupEllipse(hx, hy, 336, 304, tilt, furLight, fur, 1, 0);
+  const blaze = hp(0, -138);
+  pupEllipse(blaze[0], blaze[1], 74, 138, tilt, cream, [255, 240, 210], 0.55, 30);
+  const chL = hp(-262, 120);
+  pupEllipse(chL[0], chL[1], 90, 120, tilt + 0.3, [236, 178, 104], [236, 178, 104], 0.35, 30);
+  const chR = hp(262, 120);
+  pupEllipse(chR[0], chR[1], 90, 120, tilt - 0.3, [236, 178, 104], [236, 178, 104], 0.35, 30);
+  const tuftBase = hp(0, -296);
+  pupStroke([tuftBase, hp(-26, -352), hp(-52, -366)], 15, 3, furLight, 1);
+  pupStroke([tuftBase, hp(6, -360), hp(16, -384)], 16, 3, furLight, 1);
+  pupStroke([tuftBase, hp(34, -348), hp(62, -356)], 14, 3, furLight, 1);
+
+  const muz = hp(0, 128);
+  pupEllipse(muz[0], muz[1], 158, 110, tilt, cream, [253, 234, 200], 1, 4);
+
+  for (const sgn of [-1, 1]) {
+    const ex = sgn * 142;
+    const ey = -26;
+    const e = hp(ex, ey);
+    pupEllipse(e[0], e[1], 68, 86, tilt, [74, 48, 34], [44, 28, 20], 1, 0);
+    pupEllipse(e[0], e[1] + 28, 48, 46, tilt, [120, 82, 52], [120, 82, 52], 0.55, 18);
+    const h1 = hp(ex - 22, ey - 28);
+    pupCircle(h1[0], h1[1], 22, [255, 255, 255], 0.98, 2);
+    const h2 = hp(ex + 20, ey + 30);
+    pupCircle(h2[0], h2[1], 9, [255, 255, 255], 0.9, 1);
+    const h3 = hp(ex + 8, ey - 54);
+    pupCircle(h3[0], h3[1], 6, [255, 255, 255], 0.7, 1);
+    const lidPts: Array<[number, number]> = [];
+    for (let k = 0; k <= 8; k++) {
+      const th = Math.PI * (1.06 + (0.88 * k) / 8);
+      lidPts.push(hp(ex + 70 * Math.cos(th), ey + 88 * Math.sin(th)));
+    }
+    pupStroke(lidPts, 6, 6, [170, 116, 64], 0.8);
+    for (let i = 0; i < 3; i++) {
+      const la = hp(ex + sgn * 60, ey - 40 + i * 11);
+      const lb = hp(ex + sgn * 78, ey - 52 + i * 13);
+      pupStroke([la, lb], 4.5, 1.5, [90, 58, 36], 0.9);
+    }
+    const brow = hp(ex, ey - 118);
+    pupEllipse(brow[0], brow[1], 32, 15, tilt, [255, 243, 219], [255, 243, 219], 0.35, 10);
+  }
+
+  const nose = hp(0, 84);
+  pupEllipse(nose[0], nose[1], 48, 34, tilt, [96, 62, 54], [62, 38, 34], 1, 0);
+  const noseH = hp(-14, 72);
+  pupEllipse(noseH[0], noseH[1], 14, 8, tilt - 0.4, [255, 255, 255], [255, 255, 255], 0.55, 3);
+  pupStroke([hp(0, 112), hp(0, 128)], 5, 5, [150, 100, 80], 0.9);
+  pupStroke([hp(-24, 134), hp(0, 130), hp(24, 134)], 4.5, 4.5, [150, 100, 80], 0.85);
+  const ton = hp(0, 160);
+  pupEllipse(ton[0], ton[1], 33, 42, tilt, [250, 148, 164], [240, 116, 140], 1, 0);
+  pupStroke([hp(0, 136), hp(0, 188)], 4, 3, [222, 96, 122], 0.8);
+  const tonH = hp(-11, 150);
+  pupEllipse(tonH[0], tonH[1], 9, 15, tilt, [255, 255, 255], [255, 255, 255], 0.35, 4);
+
+  const blL = hp(-222, 104);
+  pupEllipse(blL[0], blL[1], 58, 34, tilt + 0.2, [250, 158, 158], [250, 158, 158], 0.45, 22);
+  const blR = hp(222, 104);
+  pupEllipse(blR[0], blR[1], 58, 34, tilt - 0.2, [250, 158, 158], [250, 158, 158], 0.45, 22);
+
+  const pawC: [number, number] = [828, 652];
+  pupEllipse(pawC[0] + 58, pawC[1] + 96, 84, 108, -0.5, fur, furDark, 1, 0);
+  pupEllipse(pawC[0], pawC[1], 108, 98, -0.2, furLight, fur, 1, 0);
+  pupEllipse(pawC[0], pawC[1] + 18, 58, 46, -0.1, [248, 150, 162], [240, 124, 142], 1, 0);
+  const toeOff: Array<[number, number, number]> = [[-66, -52, 21], [-24, -72, 24], [22, -74, 24], [64, -54, 21]];
+  for (const [tx, ty, tr] of toeOff) {
+    pupCircle(pawC[0] + tx, pawC[1] + ty, tr, [248, 150, 162], 1, 0);
+  }
+  pupEllipse(318, 832, 46, 68, 0.25, fur, furDark, 1, 0);
+  pupEllipse(296, 888, 80, 48, 0.12, furLight, fur, 1, 0);
+  pupEllipse(296, 896, 38, 24, 0.08, [248, 150, 162], [240, 124, 142], 0.95, 0);
+  pupCircle(262, 862, 13, [248, 150, 162], 0.95, 0);
+  pupCircle(296, 854, 14, [248, 150, 162], 0.95, 0);
+  pupCircle(330, 862, 13, [248, 150, 162], 0.95, 0);
+
+  pupHeart(148, 168, 30, [245, 120, 145], 0.85);
+  pupHeart(886, 138, 22, [245, 120, 145], 0.8);
+  pupHeart(806, 286, 14, [250, 150, 165], 0.75);
+  pupHeart(196, 330, 15, [250, 150, 165], 0.7);
+  pupSparkle(232, 116, 26, [255, 255, 255], 0.9);
+  pupSparkle(918, 392, 20, [255, 255, 255], 0.85);
+  pupSparkle(96, 470, 16, [255, 255, 255], 0.8);
+  pupSparkle(700, 96, 15, [255, 255, 255], 0.75);
+
+  for (let y = 0; y < pupH; y++) {
+    for (let x = 0; x < pupW; x++) {
+      const dx = (x - 512) / 512;
+      const dy = (y - 512) / 512;
+      const d = Math.sqrt(dx * dx + dy * dy);
+      const v = Math.max(0, Math.min(1, (d - 0.95) * 0.55));
+      if (v > 0) pupPlot(x, y, [214, 150, 110], v * 0.16);
+    }
+  }
+}
+
+pupDraw();
+const pupOutDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
+pupMk(pupOutDir, { recursive: true });
+pupWr(pupOutDir + "/entry.png", pupEncodePng());
